@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Midnight Garden</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+"use strict";
+
+/* ============================================================================
+   MIDNIGHT GARDEN
+   A dense mass of small flowers low in the frame, thinning upward into black.
+   Written from scratch for a point-and-line renderer.
+
+   WORLD AND CAMERA
+     The camera sits at the origin looking down -Z. A point at depth z is
+     divided by w = 6 - z, so  w = 6 is the screen plane.
+     Vertical  screen Y (in -1..1) = (worldY + FRAME) * uF / w
+     Horizontal screen X (in -1..1) = worldX * uF / (w * ASPECT)
+     Inverting these gives the world position for any (X, Y, depth) we want,
+     which is how every flower, leaf and seed head below is placed.
+   ============================================================================ */
+
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false })
+        || cv.getContext('experimental-webgl', { antialias: true, alpha: false });
+
+// ---- visible status line: tells you what happened, on screen, no console needed ----
+const status = document.createElement('div');
+status.style.cssText = 'position:fixed;left:0;top:0;z-index:9;color:#7fdc7f;'
+  + 'font:12px/1.45 monospace;background:rgba(0,0,0,.75);padding:6px 9px;'
+  + 'pointer-events:none;white-space:pre';
+document.body.appendChild(status);
+function say(msg) { status.textContent = msg; }
+say('script running\nwebgl: ' + (gl ? 'ok' : 'UNAVAILABLE'));
+
+if (!gl) {
+  status.style.color = '#ff8a8a';
+  say('script running\nwebgl: UNAVAILABLE\n\nYour browser is not giving this page a WebGL context.\n'
+    + 'Nothing can be drawn until that works.\nTry: chrome://gpu  or  edge://gpu');
+}
+
+/* ---------- deterministic random: same garden on every reload ---------- */
+let _s = 20261230;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+/* ---------- the camera and the projection, in one place ---------- */
+const FRAME  = 0.62;   // how far the world is shifted up the screen
+const ASPECT_NOMINAL = 1.60;
+const FOCUS  = 3.0;    // focal length in world units
+const NEAR_W = 1.35;   // closest a point may come to the eye
+
+/* Screen -> world. X and Y are in -1..1 (the frame), z is a world depth.
+   uF and asp are the values the render loop actually uses, so the mapping
+   stays true at any window size.
+     screenX = worldX * uF / (asp * w)
+     screenY = (worldY + FRAME) * uF / w
+   Inverted:
+     worldX = screenX * asp * w / uF
+     worldY = screenY * w / uF - FRAME                                     */
+function worldAt(X, Y, z, uF, asp) {
+  const w = 6 - z;
+  return [X * asp * w / uF, Y * w / uF - FRAME, z];
+}
+function screenOf(p, uF, aspect) {
+  const w = 6 - p[2];
+  return [(p[0] * uF / aspect) / w, ((p[1] + FRAME) * uF) / w, w];
+}
+
+/* ---------- palette ----------
+   Cream-to-blush petals with magenta streaking; leaves are very dark and
+   desaturated so only the flowers carry light. Muted throughout: this is a
+   low-light garden, not a bright one.                                */
+const C = {
+  petalPale:  [0.86, 0.78, 0.78],
+  starCool:   [1.00, 1.00, 1.00],
+  starWarm:   [1.00, 0.90, 0.62],
+  moonLit:    [0.97, 0.96, 0.90],
+  moonPale:   [0.90, 0.90, 0.86],
+  moonDark:   [0.62, 0.63, 0.62],
+  petalCream: [0.90, 0.86, 0.80],
+  petalBlush: [0.79, 0.60, 0.68],
+  petalRose:  [0.86, 0.66, 0.71],
+  petalMag:   [0.60, 0.16, 0.36],
+  petalDeep:  [0.44, 0.08, 0.25],
+  centreYel:  [0.72, 0.62, 0.30],
+  centreRed:  [0.52, 0.16, 0.22],
+  leafDark:   [0.08, 0.13, 0.07],
+  leafMid:    [0.13, 0.21, 0.10],
+  leafEdge:   [0.19, 0.28, 0.13],
+  stemCol:    [0.10, 0.16, 0.08],
+  budGreen:   [0.16, 0.24, 0.11],
+  budTip:     [0.44, 0.34, 0.30],
+  seedCol:    [0.42, 0.36, 0.31],
+};
+const LIGHT = norm([-0.30, 0.50, 0.81]);
+
+/* ---------- vertex buffers ----------
+   one vertex = 12 floats: pos3, col3, vec3 (sway direction * length),
+                            seed, flag, flag
+   flags:  0 = body (opaque),  1 = grass blade (sways),  2 = seed head
+                                                                     */
+const BODY  = [];   // petals, leaves, stems, buds, centres
+const BLADE = [];   // thin blades and stalk lines
+
+function put(arr, p, c, v, seed, flag) {
+  arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag, flag);
+}
+// one end of a line, the other end given by v
+function line(arr, p, c, v, seed, flag) {
+  put(arr, p, c, v, seed, flag);
+  put(arr, [p[0] + v[0], p[1] + v[1], p[2] + v[2]], c, v, seed, flag);
+}
+
+/* ---------- a basis for a flower: its own axis, and the plane across it ---------- */
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z);
+  if (Math.hypot(X[0], X[1], X[2]) < 1e-4) X = [1, 0, 0];
+  X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2],
+              center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2],
+              center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2],
+               X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2],
+               X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+/* ============================================================================
+   ONE BLOSSOM
+   Five petals radiating from a pinched centre, flat and slightly recurved,
+   each petal streaked with a darker line down its middle. Small enough that
+   a cluster of them reads as one spray.
+   ============================================================================ */
+function addBlossom(center, axis, R, opts) {
+  opts = opts || {};
+  const fr = frame(center, axis);
+  const nPet = opts.petals || 5;
+  const nPts = opts.points || 320;
+  const streak = opts.streak !== false;
+  const tilt = opts.tilt || 0.0;          // how much the flower faces the camera
+
+  for (let pi = 0; pi < nPet; pi++) {
+    const az = pi * TAU / nPet + rnd(-0.10, 0.10);
+    const ca = Math.cos(az), sa = Math.sin(az);
+    const halfW = Math.PI / nPet * (opts.fan || 0.80);   // angular half-width
+    for (let i = 0; i < nPts; i++) {
+      // u along the petal (0 at the centre), v across it (-1..1)
+      const u = Math.pow(rand(), 0.62);
+      const v = rnd(-1, 1);
+      const av = Math.abs(v);
+      // petal outline: narrow at the base, widening to a rounded spatula tip
+      const shape = Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.80));
+      const wide = halfW * (0.30 + 0.70 * shape);
+      const ang = az + v * wide;
+      // radius: the petal lies almost flat, lifting only at the very tip
+      const r = R * (0.16 + 0.84 * u);
+      const lift = R * (0.05 * Math.sin(Math.PI * u) - tilt * 0.10 * u);
+      const local = [Math.cos(ang) * r, Math.sin(ang) * r, lift];
+      const W = fr.pt(local);
+
+      // the petal's face, tipped back toward the camera
+      let nrm = fr.dir(norm([Math.cos(ang) * 0.42, Math.sin(ang) * 0.42,
+                             tilt + 0.90]));
+
+      // ---- colour ----
+      let c;
+      if (rand() < 0.16) {
+        // a few blossoms in the bed are magenta rather than cream
+        c = mix3(C.petalMag, C.petalDeep, smooth(0.2, 0.95, av) * 0.7);
+        c = mix3(c, C.petalRose, smooth(0.80, 1, u) * 0.45);
+      } else {
+        c = mix3(C.petalCream, C.petalPale, smooth(0.15, 0.9, u));
+        // blush gathers toward the petal edges
+        c = mix3(c, C.petalBlush, smooth(0.45, 1.0, av) * 0.72);
+        // pale throat where the petals meet the centre
+        c = mix3(c, C.petalPale, (1 - smooth(0.05, 0.40, u)) * 0.55);
+      }
+      // the dark streak down the midline of each petal
+      if (streak && u > 0.20) {
+        const mid = 1 - smooth(0.0, 0.30, av);
+        const along = smooth(0.20, 0.45, u) * (1 - smooth(0.86, 1.0, u));
+        c = mix3(c, C.petalMag, mid * along * (opts.streakAmt || 0.62));
+      }
+      // grain so the mass has texture rather than flat bands
+      const lit = 0.30 + 0.78 * Math.max(0, nrm[0] * LIGHT[0] + nrm[1] * LIGHT[1] + nrm[2] * LIGHT[2]);
+      const shade = lit * (0.80 + 0.36 * rand());
+      if (rand() < 0.03) c = c.map(x => Math.min(1, x * 1.6));   // stray bright grain
+      put(BODY, W, [Math.min(1, c[0] * shade), Math.min(1, c[1] * shade), Math.min(1, c[2] * shade)],
+          [0, 0, 0], rand(), 0);
+    }
+  }
+
+  // ---- centre: a small disc, yellow ringed with red, plus a few anthers ----
+  const nCent = opts.centre == null ? 90 : opts.centre;
+  for (let i = 0; i < nCent; i++) {
+    const th = rand() * TAU, rr = R * 0.20 * Math.sqrt(rand());
+    const p = fr.pt([Math.cos(th) * rr, Math.sin(th) * rr, R * 0.06]);
+    let c = mix3(C.centreRed, C.centreYel, smooth(0.0, R * 0.20, rr));
+    if (rand() < 0.35) c = C.centreRed;
+    put(BODY, p, c.map(x => x * rnd(0.7, 1.15)), [0, 0, 0], rand(), 0);
+  }
+  // stamens: short filaments from the centre, each with a dab on top
+  if (opts.stamens !== false) {
+    for (let s = 0; s < (opts.nStamens || 7); s++) {
+      const th = rand() * TAU, len = R * rnd(0.28, 0.46);
+      const d = [Math.cos(th), Math.sin(th), rnd(0.15, 0.55)];
+      const base = fr.pt([0, 0, R * 0.05]);
+      const tip = fr.pt([d[0] * len, d[1] * len, R * 0.05 + d[2] * len * 0.6]);
+      const dir = norm([tip[0] - base[0], tip[1] - base[1], tip[2] - base[2]]);
+      const seed = rand();
+      line(BLADE, base, C.petalPale, dir.map(x => x * len * 0.9), seed, 1);
+      // anther
+      for (let k = 0; k < 14; k++) {
+        put(BODY, [tip[0] + rnd(-1, 1) * R * 0.04, tip[1] + rnd(-1, 1) * R * 0.04, tip[2] + rnd(-1, 1) * R * 0.04],
+            C.centreYel.map(x => x * rnd(0.8, 1.2)), [0, 0, 0], rand(), 0);
+      }
+    }
+  }
+}
+
+/* ============================================================================
+   A LEAF
+   Narrow, lance-shaped, held nearly upright with a slight twist. Very dark
+   so it registers as silhouette against the flowers.
+   ============================================================================ */
+function addLeaf(center, axis, L, wide) {
+  const fr = frame(center, axis);
+  const n = 420;
+  for (let i = 0; i < n; i++) {
+    const u = Math.pow(rand(), 0.75), v = rnd(-1, 1);
+    const shape = Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.62));
+    const halfW = (wide || 0.10) * shape;
+    // slight twist along the length so the blade catches different light
+    const tw = 0.55 * u;
+    const across = v * halfW;
+    const local = [across * Math.cos(tw), across * Math.sin(tw), u * L];
+    const W = fr.pt(local);
+    let nrm = fr.dir(norm([-Math.sin(tw), Math.cos(tw), 0.22]));
+    if (nrm[2] < 0) nrm = [-nrm[0], -nrm[1], -nrm[2]];
+    let c = mix3(C.leafDark, C.leafMid, 0.20 + 0.60 * rand() * u);
+    if (Math.abs(v) < 0.10) c = mix3(c, C.leafEdge, 0.45);     // midrib catches light
+    if (u > 0.92) c = mix3(c, C.leafEdge, 0.30);
+    const lit = 0.34 + 0.80 * Math.max(0, nrm[0] * LIGHT[0] + nrm[1] * LIGHT[1] + nrm[2] * LIGHT[2]);
+    put(BODY, W, c.map(x => Math.min(1, x * lit * rnd(0.85, 1.12))), [0, 0, 0], rand(), 0);
+  }
+}
+
+/* ============================================================================
+   A CLOSED BUD
+   A small pointed capsule of green with a blush tip, on a short stalk.
+   ============================================================================ */
+function addBud(center, axis, L) {
+  const fr = frame(center, axis);
+  for (let i = 0; i < 360; i++) {
+    const u = Math.pow(rand(), 0.85), th = rand() * TAU;
+    const ribs = Math.cos(5 * th);
+    const rad = 0.34 * L * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.72) * (1 + 0.07 * ribs);
+    const p = [rad * Math.cos(th), rad * Math.sin(th), u * L];
+    const W = fr.pt(p);
+    let nrm = fr.dir(norm([Math.cos(th), Math.sin(th), 0.35]));
+    if (nrm[2] < 0) nrm = [-nrm[0], -nrm[1], -nrm[2]];
+    let c = mix3(C.budGreen, C.budTip, smooth(0.25, 0.95, u));
+    if (ribs < -0.65) c = mix3(c, C.leafDark, 0.55);
+    const lit = 0.32 + 0.78 * Math.max(0, nrm[0] * LIGHT[0] + nrm[1] * LIGHT[1] + nrm[2] * LIGHT[2]);
+    put(BODY, W, c.map(x => Math.min(1, x * lit)), [0, 0, 0], rand(), 0);
+  }
+}
+
+/* ============================================================================
+   A PALE SEED HEAD
+   The small star-shaped husks scattered among the flowers: five ribs meeting
+   at a point, each tipped with a fine pale thread.
+   ============================================================================ */
+function addSeedHead(center, axis, L) {
+  const fr = frame(center, axis);
+  const ribs = 5;
+  for (let k = 0; k < ribs; k++) {
+    const az = k * TAU / ribs + rnd(-0.15, 0.15);
+    const ca = Math.cos(az), sa = Math.sin(az);
+    for (let i = 0; i < 60; i++) {
+      const u = Math.pow(rand(), 0.7), v = rnd(-1, 1) * 0.22;
+      const r = L * u;
+      const p = fr.pt([(ca * r) + v * L * 0.10, (sa * r) + v * L * 0.10, L * 0.06 * (1 - u)]);
+      const c = mix3(C.seedCol, C.petalPale, 0.25 + 0.55 * rand());
+      put(BODY, p, c.map(x => x * rnd(0.75, 1.1)), [0, 0, 0], rand(), 2);
+    }
+    // the thread at the tip
+    const tip = fr.pt([ca * L, sa * L, 0]);
+    const d = fr.dir(norm([ca * 0.4, sa * 0.4, 0.9]));
+    line(BLADE, tip, C.petalPale, d.map(x => x * L * rnd(0.5, 0.9)), rand(), 2);
+  }
+}
+
+/* ============================================================================
+   A STALK
+   Thin, gently curved, drawn as two crossing lines so it has some body.
+   ============================================================================ */
+function addStalk(a, ctrl, b, rad, col) {
+  const N = 10;
+  const col2 = col || C.stemCol;
+  for (let i = 0; i < N; i++) {
+    const t0 = i / N, t1 = (i + 1) / N;
+    const at = t => {
+      const m = 1 - t;
+      return [0, 1, 2].map(q => m * m * a[q] + 2 * m * t * ctrl[q] + t * t * b[q]);
+    };
+    const P = at(t0), Q = at(t1);
+    const d = [Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]];
+    const seed = rand();
+    // two lines at right angles give the stalk thickness without a tube
+    line(BLADE, P, col2, d, seed, 1);
+    line(BLADE, [P[0] + rad, P[1], P[2]], col2, d, seed, 1);
+    line(BLADE, [P[0], P[1], P[2] + rad], col2, d, seed, 1);
+  }
+}
+
+/* ============================================================================
+   A TALL BLADE OF GRASS
+   Long, thin, and curving over at the top, as in the reference. These are the
+   strokes that make the bed read as growth rather than a heap of flowers.
+   ============================================================================ */
+function addBlade(base, len, lean, col, seedBase) {
+  const N = 9;
+  const dir = norm([lean[0], lean[1], lean[2]]);
+  // the blade bends over along its length, so each segment turns a little more
+  let p = base.slice();
+  let d = dir.slice();
+  const bend = rnd(0.10, 0.30) * (rand() < 0.5 ? -1 : 1);
+  for (let i = 0; i < N; i++) {
+    const t = i / N;
+    // rotate the direction slightly outward and downward as we go up
+    const turn = bend * (0.35 + t);
+    const nd = norm([d[0] + turn * 0.30, d[1] - turn * 0.22, d[2] + turn * 0.10]);
+    const seg = len / N;
+    const q = [p[0] + nd[0] * seg, p[1] + nd[1] * seg, p[2] + nd[2] * seg];
+    const segDir = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+    const seed = rand();
+    // two crossing lines, tapering: only the first half gets both
+    line(BLADE, p, col, segDir, seed, 1);
+    if (t < 0.55) line(BLADE, [p[0] + 0.02, p[1], p[2] + 0.02], col, segDir, seed, 1);
+    p = q; d = nd;
+  }
+}
+
+
+/* ============================================================================
+   THE SKY
+   Stars sit on a far shell so they never move relative to each other; the
+   moon is a small disc with a ragged terminator curve so it reads as a
+   lit phase rather than a flat circle.
+   ============================================================================ */
+const SKY = [];
+
+function addStars(n, W3) {
+  // A FLAT far plane, placed by screen position so the stars are guaranteed
+  // to be in frame. A spherical shell put them at world y 11..46, which
+  // projects to screen y 1.4..5.8 -- entirely above the visible edge.
+  // z = -40 keeps them fixed: at that depth the view sway moves them ~1px.
+  const Z_STAR = -40;
+  for (let i = 0; i < n; i++) {
+    const X = rnd(-1.04, 1.04);
+    // concentrated just above the bed, thinning toward the top of the frame
+    const Y = 0.20 + 0.78 * Math.pow(rand(), 1.35);
+    const p = W3(X, Y, Z_STAR + rnd(-6, 6));
+    // white and yellow, as asked: roughly half warm gold, half pure white
+    const warm = grand01() < 0.52;
+    const mag = Math.pow(rand(), 1.9);            // brighter overall than before
+    const b = 0.45 + 0.55 * mag;
+    let c = warm ? C.starWarm : [1.0, 1.0, 1.0];
+    c = c.map(x => Math.min(1, x * b));
+    // the brightest few go to full white so they read as glitter
+    if (mag > 0.82) c = [1.0, 1.0, 0.98];
+    // flag 4 = star: the shader twinkles these and enlarges them
+    put(SKY, p, c, [0, 0, 0], rand(), 4);
+  }
+}
+// a second tiny generator so the sky does not share the bed's seed stream
+let _s2 = 777771;
+function grand01() { _s2 = (_s2 * 1664525 + 1013904223) >>> 0; return _s2 / 4294967296; }
+
+function addMoon(center, R) {
+  // A disc facing the camera, lit from the lower right, with a soft
+  // terminator so roughly two thirds of it shows.
+  const fr = frame(center, [0, 0, 1]);          // face the camera
+  const lx = 0.62, ly = -0.30;                  // direction the light comes from
+  for (let i = 0; i < 5200; i++) {
+    const th = rand() * TAU;
+    const rr = R * Math.sqrt(rand());           // even fill across the disc
+    const p2 = [Math.cos(th) * rr, Math.sin(th) * rr];
+    // how far this point is along the light direction
+    const d = (p2[0] * lx + p2[1] * ly) / R;
+    // ragged terminator: a little noise so the shadow edge is not a clean arc
+    const edge = d + rnd(-0.05, 0.05);
+    let c;
+    if (edge > 0.02) {
+      c = C.moonLit;                            // full sunlit side
+    } else if (edge > -0.16) {
+      // the terminator: a soft ramp so it does not look cut out
+      const t = smooth(-0.16, 0.02, edge);
+      c = mix3(C.moonDark, C.moonLit, t);
+    } else {
+      c = C.moonDark;                           // the shaded limb, still visible
+    }
+    // surface mottling: a few broad darker patches
+    const m = Math.sin(p2[0] * 2.6 + 1.1) * Math.sin(p2[1] * 2.2 - 0.4);
+    if (m > 0.45 && edge > 0.02) c = mix3(c, C.moonPale, 0.35);
+    const W = fr.pt([p2[0], p2[1], 0]);
+    // a faint glow just outside the limb so it sits in the sky, not on it
+    const limb = rr / R;
+    const bright = (0.55 + 0.62 * Math.max(0, d + 0.4)) * (1 - 0.25 * limb * limb);
+    put(SKY, W, c.map(x => Math.min(1, x * bright)), [0, 0, 0], rand(), 3);
+  }
+  // the halo: dim points scattered just beyond the limb
+  for (let i = 0; i < 1400; i++) {
+    const th = rand() * TAU;
+    const rr = R * rnd(1.02, 1.75);
+    const W = fr.pt([Math.cos(th) * rr, Math.sin(th) * rr, 0]);
+    const g = 0.05 + 0.16 * (1 - (rr / R - 1.02) / 0.73);
+    put(SKY, W, C.starCool.map(x => x * g), [0, 0, 0], rand(), 3);
+  }
+}
+
+/* ============================================================================
+   BUILD THE BED
+   Flowers are placed on four depth bands. Within each band they are strung
+   along a gentle arc so the bed has a near edge and recedes, and the arc is
+   decorrelated from the camera's own motion.
+   ============================================================================ */
+function build() {
+  // the same lens the render loop uses, so placement is true at this aspect
+  const asp = Math.max(0.35, (window.innerWidth || 1600) / (window.innerHeight || 900));
+  const uF = Math.min(FOCUS / 2.0, FOCUS * asp / 1.8);
+  const W3 = (X, Y, z) => worldAt(X, Y, z, uF, asp);
+
+  /* ---- the sky: stars high up, and a small moon ----
+     Placed with W3 like everything else, so it stays in frame at any size.
+     The bed tops out near screen Y -0.04, so anything above 0.15 is clear sky. */
+  addStars(2600, W3);
+  addMoon(W3(0.46, 0.52, -40), 3.1);
+  /* ---- 1. the far field: a scatter of tiny dim points for depth ---- */
+  for (let i = 0; i < 3400; i++) {
+    const z = rnd(-30, -9);
+    const X = rnd(-1.15, 1.15);
+    // upward bias: nothing dim in the very top of the frame
+    const Y = rnd(-1.05, -0.12) * (1 - 0.35 * Math.pow(Math.abs(X), 1.4));
+    const p = W3(X, Y, z);
+    const g = rnd(0.02, 0.10);
+    put(BODY, p, [g * 1.05, g, g * 0.95], [0, 0, 0], rand(), 0);
+  }
+
+  /* ---- 2. depth bands of flowers ----
+     Each band: how far back, how high on screen, how many blooms, how wide
+     it spreads, and how big a bloom is. Sizes are solved so the nearest
+     band reads about 9% of the frame width per bloom.                    */
+  // R is solved so a bloom lands at a target radius in PIXELS:
+  //   px = R * uF / (asp * w) * W/2   =>   R = px * 2 * asp * w / (W * uF)
+  // At 1080p this gives roughly 60, 52, 44 and 36 px across, per the reference.
+  // Y0..Y1 are SCREEN heights; worldAt turns them into world positions.
+  const BANDS = [
+    { z:  -3.2, Y0: -1.05, Y1: -0.30, blooms: 76, spread: 1.10, R: 0.409, leaves: 96 },
+    { z:  -5.0, Y0: -0.80, Y1: -0.16, blooms: 62, spread: 1.00, R: 0.424, leaves: 82 },
+    { z:  -7.5, Y0: -0.58, Y1: -0.04, blooms: 46, spread: 0.88, R: 0.440, leaves: 62 },
+    { z: -11.0, Y0: -0.36, Y1:  0.06, blooms: 32, spread: 0.74, R: 0.453, leaves: 40 },
+  ];
+
+  for (let bi = 0; bi < BANDS.length; bi++) {
+    const B = BANDS[bi];
+
+    /* --- the blooms --- */
+    for (let i = 0; i < B.blooms; i++) {
+      // u across the bed; a slight upward curve on the ends keeps the mass
+      // from cutting off in a straight line
+      const u = (i / (B.blooms - 1)) * 2 - 1 + rnd(-0.05, 0.05);
+      const X = u * B.spread;
+      // flowers sit lower in the middle of the bed and rise at the edges
+      const Y = B.Y0 + (B.Y1 - B.Y0) * Math.pow(rand(), 0.65) * (1 - 0.22 * Math.abs(u));
+      const z = B.z + rnd(-0.7, 0.7);
+      const center = W3(X, Y, z);
+      // face the camera: mostly up, tipped toward the eye
+      const axis = norm([rnd(-0.25, 0.25), rnd(0.55, 0.80), rnd(0.35, 0.70)]);
+      const R = B.R * rnd(0.78, 1.22);
+
+      addBlossom(center, axis, R, {
+        petals: rand() < 0.55 ? 5 : 6,
+        points: 260,
+        streak: true,
+        streakAmt: rnd(0.45, 0.78),
+        tilt: rnd(0.10, 0.40),
+        nStamens: 7,
+        fan: rnd(0.74, 0.88),
+      });
+
+      // a short stalk running down out of the flower
+      const down = [rnd(-0.08, 0.08), -1, rnd(-0.08, 0.08)];
+      const len = R * rnd(2.6, 4.4);
+      const mid = [center[0] + rnd(-0.05, 0.05), center[1] - len * 0.5, center[2] + rnd(-0.04, 0.04)];
+      const foot = [center[0] + rnd(-0.10, 0.10), center[1] - len, center[2] + rnd(-0.08, 0.08)];
+      addStalk(center, mid, foot, R * 0.10, C.stemCol);
+    }
+
+    /* --- buds tucked among the blooms --- */
+    const nBud = Math.max(5, Math.round(B.blooms * 0.20));
+    for (let i = 0; i < nBud; i++) {
+      const u = rnd(-1, 1);
+      const X = u * B.spread * 0.95;
+      const Y = B.Y0 + (B.Y1 - B.Y0) * rnd(0.15, 0.95);
+      const z = B.z + rnd(-0.8, 0.8);
+      const center = W3(X, Y, z);
+      const axis = norm([rnd(-0.3, 0.3), rnd(0.6, 0.95), rnd(0.25, 0.6)]);
+      const L = B.R * rnd(0.85, 1.35);
+      addBud(center, axis, L);
+      // stalk
+      const mid = [center[0], center[1] - RORD(L) * 1.6, center[2] + rnd(-0.05, 0.05)];
+      const foot = [center[0] + rnd(-0.08, 0.08), center[1] - L * 3.6, center[2]];
+      addStalk(center, mid, foot, L * 0.10, C.stemCol);
+    }
+
+    /* --- the leaves that fill the bed --- */
+    for (let i = 0; i < B.leaves; i++) {
+      const u = rnd(-1.05, 1.05);
+      const X = u * B.spread * 1.05;
+      const Y = B.Y0 - rnd(0.0, 0.30) + (B.Y1 - B.Y0) * rnd(0.0, 0.75);
+      const z = B.z + rnd(-1.0, 1.0);
+      const center = W3(X, Y, z);
+      const axis = norm([rnd(-0.55, 0.55), rnd(0.55, 1.05), rnd(-0.25, 0.35)]);
+      addLeaf(center, axis, B.R * rnd(3.4, 6.5), rnd(0.055, 0.095));
+    }
+  }
+
+  /* ---- 3. the grass: long strokes low in the frame ---- */
+  for (let i = 0; i < 2100; i++) {
+    const X = rnd(-1.30, 1.30);
+    const z = rnd(-12, -1.6);
+    const Y = rnd(-1.20, -0.55);
+    const base = W3(X, Y, z);
+    const lean = [rnd(-0.55, 0.55), rnd(0.65, 1.0), rnd(-0.25, 0.35)];
+    const len = rnd(0.10, 0.40);
+    const g = rnd(0.05, 0.17);
+    addBlade(base, len, lean, [g * 0.75, g * 1.15, g * 0.55], rand());
+  }
+
+  /* ---- 4. more grass, shorter, higher up: fills between the flowers ---- */
+  for (let i = 0; i < 1600; i++) {
+    const X = rnd(-1.15, 1.15);
+    const z = rnd(-16, -3);
+    const Y = rnd(-1.05, -0.20);
+    const base = W3(X, Y, z);
+    const lean = [rnd(-0.5, 0.5), rnd(0.7, 1.05), rnd(-0.2, 0.3)];
+    const g = rnd(0.04, 0.13);
+    addBlade(base, rnd(0.07, 0.26), lean, [g * 0.7, g * 1.10, g * 0.5], rand());
+  }
+
+  /* ---- 5. pale seed heads scattered through the bed ---- */
+  for (let i = 0; i < 110; i++) {
+    const X = rnd(-1.10, 1.10);
+    const z = rnd(-11, -2.5);
+    const Y = rnd(-1.05, -0.25);
+    const center = W3(X, Y, z);
+    const axis = norm([rnd(-0.3, 0.3), rnd(0.5, 0.9), rnd(0.3, 0.7)]);
+    addSeedHead(center, axis, rnd(0.05, 0.11));
+  }
+
+}
+// small helper kept separate so the bud stalk reads clearly
+function RORD(L) { return L * 0.85; }
+
+build();
+
+/* ============================================================================
+   RENDER
+   ============================================================================ */
+const VS = `
+attribute vec3 aPos, aCol, aVec;
+attribute vec2 aSF;
+attribute float aFlag;
+uniform mat3 uR;
+uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair;
+varying vec4 vC;
+
+// a slow, smooth, looping drift field used for the sway
+vec3 drift(vec3 p, float t) {
+  return vec3(
+    sin(p.y * 1.7 + t * 0.50) + 0.6 * sin(p.z * 2.9 + p.x * 1.1 + t * 0.33),
+    sin(p.x * 2.0 + t * 0.43 + 1.7) + 0.6 * sin(p.z * 2.5 - t * 0.37 + p.y * 0.8),
+    sin(p.x * 2.7 + p.y * 1.0 + t * 0.39) + 0.6 * sin(p.y * 2.3 - t * 0.47));
+}
+
+void main() {
+  float s = aSF.x, tip = aSF.y;
+  vec3 p = aPos;
+  float szMul = 1.0, alMul = 1.0;
+
+  if (aFlag > 3.5) {
+    // star: glitter. Strong twinkle on a per-star phase, and a larger point.
+    float tw = 0.35 + 0.65 * pow(0.5 + 0.5 * sin(uT * 2.3 + s * 143.0), 2.0);
+    alMul *= tw;
+    szMul  = 1.6 + 1.5 * tw;
+    // a slow drift so they shimmer rather than sit perfectly still
+    p += 0.20 * vec3(sin(uT * 0.21 + s * 31.0), cos(uT * 0.17 + s * 19.0), 0.0);
+  } else if (aFlag > 0.5 && aFlag < 1.5) {
+    // grass and stalk: the far end of the stroke swings, the base stays put
+    float ph = s * 70.0;
+    p += tip * length(aVec) * uHair * vec3(
+          0.55 * sin(uT * 0.90 + ph) + 0.25 * sin(uT * 2.1 + ph * 1.3),
+          0.10 * sin(uT * 0.70 + ph * 0.7),
+          0.35 * cos(uT * 0.80 + ph * 1.1));
+  } else if (aFlag > 1.5) {
+    // seed head: a light tremble only
+    p += tip * length(aVec) * 0.25 * vec3(sin(uT * 1.3 + s * 40.0), cos(uT * 1.1 + s * 33.0), 0.0);
+  }
+
+  // every point drifts a little; the flowers breathe rather than bounce
+  p += 0.014 * drift(p, uT);
+  p += 0.005 * drift(p * 3.3 + 2.0, uT * 1.7);
+  p += 0.0018 * vec3(sin(uT * 2.1 + s * 90.0), cos(uT * 2.5 + s * 70.0), sin(uT * 1.6 + s * 50.0));
+
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x * uF / uAsp, (q.y + 0.62) * uF, -q.z * 0.12 - uBias, w);
+  gl_PointSize = uPs * szMul / w * 6.0;
+  vC = vec4(aCol, uAlpha * (1.0 - 0.30 * tip) * alMul);
+}`;
+
+const FS = `precision mediump float; varying vec4 vC; void main() { gl_FragColor = vC; }`;
+
+function shader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s);
+    say('SHADER FAILED TO COMPILE\n' + (type === gl.VERTEX_SHADER ? 'vertex' : 'fragment') + '\n' + log);
+    status.style.color = '#ff8a8a';
+    throw new Error('shader compile: ' + log);
+  }
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  const log = gl.getProgramInfoLog(prog);
+  say('PROGRAM FAILED TO LINK\n' + log); status.style.color = '#ff8a8a';
+  throw new Error('link: ' + log);
+}
+gl.useProgram(prog);
+
+const loc = {};
+for (const n of ['aPos', 'aCol', 'aVec', 'aSF', 'aFlag']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {};
+for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair']) U[n] = gl.getUniformLocation(prog, n);
+
+function buffer(arr) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+  return { b, n: arr.length / 12 };
+}
+const B = { body: buffer(BODY), blade: buffer(BLADE), sky: buffer(SKY) };
+
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b);
+  const S = 48;                                  // 12 floats
+  gl.enableVertexAttribArray(loc.aPos);  gl.vertexAttribPointer(loc.aPos,  3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol);  gl.vertexAttribPointer(loc.aCol,  3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec);  gl.vertexAttribPointer(loc.aVec,  3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF);   gl.vertexAttribPointer(loc.aSF,   2, gl.FLOAT, false, S, 36);
+  gl.enableVertexAttribArray(loc.aFlag); gl.vertexAttribPointer(loc.aFlag, 1, gl.FLOAT, false, S, 44);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.max(1, W * DPR); cv.height = Math.max(1, H * DPR);
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => {
+  mouse.tx = e.clientX / W * 2 - 1;
+  mouse.ty = e.clientY / H * 2 - 1;
+}, { passive: true });
+
+let t = 0, last = performance.now();
+addEventListener('keydown', e => { if (e.key === ' ') e.preventDefault(); });
+
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; t += dt;
+  mouse.x += (mouse.tx - mouse.x) * 0.04;
+  mouse.y += (mouse.ty - mouse.y) * 0.04;
+
+  // a small, slow sway of the whole view: the garden is not on rails
+  const ay = Math.sin(t * 0.085) * 0.030 + mouse.x * 0.075;
+  const ax = Math.sin(t * 0.067 + 1) * 0.012 + mouse.y * 0.028;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  const R3 = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+
+  const asp = cv.width / cv.height;
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(true);
+
+  gl.uniformMatrix3fv(U.uR, false, R3);
+  gl.uniform1f(U.uT, t);
+  gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(FOCUS / 2.0, FOCUS * asp / 1.8));
+  gl.uniform1f(U.uPs, Math.max(2.0, Math.min(cv.height, cv.width * 1.2) / 900 * 2.6));
+  gl.uniform1f(U.uHair, 0.85 + 0.55 * Math.sin(t * 0.42));
+
+  /* ---- 1. THE SKY, FIRST ----
+     Stars and moon sit at z = -40, so the shader gives them a depth of about
+     +4.76. With LEQUAL against a buffer cleared to 1.0 that fails, and every
+     star was discarded -- the moon survived only because it shares the same
+     batch. Drawn first with the depth test OFF, they land on the black.  */
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);          // additive: stars glow
+  gl.depthMask(false);
+  gl.uniform1f(U.uAlpha, 1.0); gl.uniform1f(U.uBias, 0.04);
+  bind(B.sky); gl.drawArrays(gl.POINTS, 0, B.sky.n);
+
+  // ---- 2. the flower mass, opaque and depth-tested ----
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
+  bind(B.body); gl.drawArrays(gl.POINTS, 0, B.body.n);
+  if (t > 0.2 && status.dataset.done !== '1') {
+    status.dataset.done = '1';
+    say('script running\nwebgl: ok\npoints built: ' + B.body.n
+      + '\nlines built: ' + B.blade.n
+      + '\nif you see this and no flowers, the points are drawn but transparent');
+  }
+
+  // blended: blades and stalks
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.uniform1f(U.uAlpha, 0.62); gl.uniform1f(U.uBias, 0.01);
+  bind(B.blade); gl.drawArrays(gl.LINES, 0, B.blade.n);
+
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
